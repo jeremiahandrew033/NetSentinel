@@ -39,3 +39,36 @@ def test_local_mock(client, monkeypatch):
     result = client.post("/api/scans", json={"mode": "local", "authorized": True})
     assert result.status_code == 201
     assert result.json()["summary"]["hosts"] == 0
+
+
+@pytest.mark.parametrize("error, expected_status", [
+    (RuntimeError("Scanner unavailable"), 503),
+    (main.subprocess.TimeoutExpired(cmd="nmap", timeout=1), 502),
+    (main.ET.ParseError("Invalid scanner output"), 502),
+])
+def test_failed_scan_releases_lock_without_persisting_report(client, monkeypatch, error, expected_status):
+    """Failed local scans must not persist reports or block later scans."""
+    monkeypatch.setenv("NETSENTINEL_ALLOW_LOCAL", "1")
+
+    def fail_scan():
+        raise error
+
+    monkeypatch.setattr(main, "scan_local", fail_scan)
+    failed = client.post("/api/scans", json={"mode": "local", "authorized": True})
+    assert failed.status_code == expected_status
+    assert client.get("/api/scans").json() == []
+
+    recovered = client.post("/api/scans", json={"mode": "demo"})
+    assert recovered.status_code == 201
+    assert client.get("/api/scans").json() == [recovered.json()]
+
+
+def test_busy_scan_rejected_without_persisting_report(client):
+    """Reject overlapping scans while keeping existing lock ownership intact."""
+    with main.scan_lock:
+        response = client.post("/api/scans", json={"mode": "demo"})
+        assert response.status_code == 429
+        assert main.scan_lock.locked()
+        assert client.get("/api/scans").json() == []
+
+    assert client.post("/api/scans", json={"mode": "demo"}).status_code == 201
